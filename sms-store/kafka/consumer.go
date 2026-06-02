@@ -34,34 +34,43 @@ func (c *Consumer) ProcessMessage(msgValue []byte) error {
 
 func (c *Consumer) Start() {
 	reader := kafka.NewReader(kafka.ReaderConfig{
-		Brokers:  []string{"kafka:9092"}, 
-		Topic:    "sms_events",                
+		Brokers:  []string{"kafka:9092"},
+		Topic:    "sms_events",
 		GroupID:  "sms_consumer_group",
 		MinBytes: 10e3,
 		MaxBytes: 10e6,
 	})
-	
+
 	defer reader.Close()
 
 	fmt.Println("🎧 Kafka Consumer started, listening for messages...")
 
 	for {
-		msg, err := reader.ReadMessage(context.Background())
+		// FetchMessage does NOT auto-commit the offset — we control when to commit
+		msg, err := reader.FetchMessage(context.Background())
 		if err != nil {
-			log.Printf("❌ Error reading message: %v\n", err)
+			log.Printf("❌ Error fetching message: %v\n", err)
 			continue
 		}
 
 		err = c.ProcessMessage(msg.Value)
 		if err != nil {
-			// 1. POISON PILL CHECK: Is it just bad data?
+			// 1. POISON PILL: bad JSON will never succeed, skip and commit
 			if err == ErrInvalidJSON {
 				log.Printf("⚠️ POISON PILL: Bad data received, skipping. Data: %s\n", string(msg.Value))
-				continue // Move on to the next message
+				if commitErr := reader.CommitMessages(context.Background(), msg); commitErr != nil {
+					log.Printf("⚠️ Failed to commit poison pill offset: %v\n", commitErr)
+				}
+				continue
 			}
 
-			// 2. INFRASTRUCTURE FAILURE: It's a DB error! Crash the consumer!
-			log.Fatalf("🚨 CRITICAL: Database failure! Crashing consumer to preserve Kafka offset. Error: %v\n", err)
+			// 2. DB FAILURE: crash WITHOUT committing — Kafka will redeliver on restart
+			log.Fatalf("🚨 CRITICAL: Database failure! Crashing to preserve Kafka offset for redelivery. Error: %v\n", err)
+		}
+
+		// Only commit AFTER the message is successfully saved to MongoDB
+		if commitErr := reader.CommitMessages(context.Background(), msg); commitErr != nil {
+			log.Printf("⚠️ Failed to commit offset: %v\n", commitErr)
 		}
 
 		fmt.Printf("✅ Successfully processed and saved SMS\n")
